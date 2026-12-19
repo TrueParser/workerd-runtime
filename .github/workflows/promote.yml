@@ -1,0 +1,35 @@
+name: Promote qualified runtime
+on: workflow_dispatch
+permissions:
+  contents: write
+  packages: write
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish qualified executable layers
+        shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ secrets.QUALIFICATION_GHCR_PAT }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$GITHUB_REPOSITORY" = TrueParser/workerd-runtime
+          candidate=ghcr.io/sreekanthedayar/trueops-workerd-runtime@sha256:fe610b5783713ecd977931349c24f7e55751e7c988741462f95a9fa0ac8084ef
+          image=ghcr.io/trueparser/workerd-runtime
+          version=1.20261216.1-wiresocket.1
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u sreekanthedayar --password-stdin
+          docker buildx build --platform linux/amd64,linux/arm64 --file Dockerfile.release --build-arg "CANDIDATE=$candidate" --push --provenance=mode=max --metadata-file digest.json --label org.opencontainers.image.source=https://github.com/TrueParser/workerd-runtime --label org.opencontainers.image.vendor=TrueParser --label org.opencontainers.image.version="$version" --label org.opencontainers.image.revision="$GITHUB_SHA" --label io.wiresocket.workerd.upstream=7eef6fae3a32acd7063619ef211bb18420e31c48 --tag "$image:$version" .
+          digest=$(jq -r '.["containerimage.digest"]' digest.json)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$image@$digest"
+          printf 'Qualified workerd runtime for Linux amd64 and arm64.\n\nImage: `%s@%s`\n\nUpstream: `v1.20261216.1`. Source and native authorization patch are in this repository. No application compiler or customer build Machine is required.\n' "$image" "$digest" > "$RUNNER_TEMP/release.md"
+          gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Workerd $version" --notes-file "$RUNNER_TEMP/release.md"
+      - name: Remove runner registry authentication
+        if: always()
+        run: docker logout ghcr.io

@@ -1,0 +1,10 @@
+WireSocket workerd runtime
+Derived from Cloudflare workerd v1.20261216.1, source commit
+7eef6fae3a32acd7063619ef211bb18420e31c48.
+
+Cloudflare workerd is licensed under Apache License 2.0.
+The WireSocket changes add native Kubernetes authorization-freshness fencing
+within the existing lease thread. Upstream ownership and notices are retained.
+
+Upstream source and third-party attribution:
+https://github.com/cloudflare/workerd/tree/7eef6fae3a32acd7063619ef211bb18420e31c48

@@ -1,0 +1,91 @@
+name: Native runtime
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            config: x64-release
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            config: arm64-release
+    runs-on: ${{ matrix.runner }}
+    env:
+      ANDROID_HOME: ""
+      ANDROID_SDK_ROOT: ""
+    steps:
+      - name: Reserve space on the disposable native build runner
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          df -h .
+          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h .
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: cloudflare/workerd
+          ref: 7eef6fae3a32acd7063619ef211bb18420e31c48
+          path: upstream
+      - name: Apply the pinned native patch
+        shell: bash
+        run: |
+          cp runtime/authorization*.rs upstream/src/workerd/server/cluster/
+          cd upstream
+          git apply --check ../runtime/lease.patch
+          git apply ../runtime/lease.patch
+      - name: Native lease regressions
+        working-directory: upstream
+        shell: bash
+        run: bazel test --config=ci --jobs=2 --test_output=all --test_arg=--nocapture //src/workerd/server/cluster:cluster_test
+      - name: Build the native runtime
+        working-directory: upstream
+        shell: bash
+        run: |
+          bazel build --config=release_linux-without-pgo --config=${{ matrix.config }} --jobs=2 //src/workerd/server:workerd
+          mkdir -p ../image/${{ matrix.arch }}
+          cp bazel-bin/src/workerd/server/workerd ../image/${{ matrix.arch }}/workerd
+          ../image/${{ matrix.arch }}/workerd --version
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish the qualified architecture
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=ghcr.io/trueparser/workerd-runtime
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          docker buildx build --platform linux/${{ matrix.arch }} --file upstream/docker/Dockerfile --push --provenance=mode=max --metadata-file digest.json --build-arg VERSION=1.20261216.1-wiresocket.1 --build-arg REVISION=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/TrueParser/workerd-runtime --label org.opencontainers.image.vendor=TrueParser --label io.wiresocket.workerd.upstream=7eef6fae3a32acd7063619ef211bb18420e31c48 --label io.wiresocket.workerd.patch=${{ github.sha }} --tag "$image:authorization-1-${{ matrix.arch }}" image
+          jq -r '.["containerimage.digest"]' digest.json > digest-${{ matrix.arch }}.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runtime-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}.txt
+  index:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: runtime-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish the immutable image index
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=ghcr.io/trueparser/workerd-runtime
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          amd64=$(cat digest-amd64.txt)
+          arm64=$(cat digest-arm64.txt)
+          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create --tag "$image:authorization-1" "$image@$amd64" "$image@$arm64"
+          docker buildx imagetools inspect "$image:authorization-1"

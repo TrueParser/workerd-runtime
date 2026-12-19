@@ -1,0 +1,182 @@
+diff --git a/src/workerd/server/cluster/http.rs b/src/workerd/server/cluster/http.rs
+index 72101ee..2d9ee52 100644
+--- a/src/workerd/server/cluster/http.rs
++++ b/src/workerd/server/cluster/http.rs
+@@ -29,6 +29,7 @@ use hyper_util::rt::TokioExecutor;
+ use hyper_util::rt::TokioIo;
+ use rustls::ClientConfig;
+ use rustls::pki_types::ServerName;
++use rustls::pki_types::pem::PemObject;
+ use rustls_platform_verifier::ConfigVerifierExt;
+ use tokio::io::AsyncRead;
+ use tokio::io::AsyncWrite;
+@@ -126,6 +127,23 @@ pub struct Http {
+ }
+ 
+ impl Http {
++    pub(crate) fn with_ca(pem: &[u8]) -> Result<Self, String> {
++        let mut roots = rustls::RootCertStore::empty();
++        for certificate in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
++            roots
++                .add(certificate.map_err(|_| "invalid authority CA")?)
++                .map_err(|_| "invalid authority CA")?;
++        }
++        if roots.is_empty() {
++            return Err("missing authority CA".into());
++        }
++        let tls = ClientConfig::builder()
++            .with_root_certificates(roots)
++            .with_no_client_auth();
++        let client = legacy::Client::builder(TokioExecutor::new()).build(Connector(Arc::new(tls)));
++        Ok(Self { client })
++    }
++
+     pub fn new() -> Result<Self, rustls::Error> {
+         let tls = Arc::new(ClientConfig::with_platform_verifier()?);
+         let client = legacy::Client::builder(TokioExecutor::new()).build(Connector(tls));
+diff --git a/src/workerd/server/cluster/keeper-test.rs b/src/workerd/server/cluster/keeper-test.rs
+index bd88fa3..44de550 100644
+--- a/src/workerd/server/cluster/keeper-test.rs
++++ b/src/workerd/server/cluster/keeper-test.rs
+@@ -18,6 +18,19 @@ use crate::bucket::Store;
+ use crate::bucket::Version;
+ use crate::bucket::memory::Memory;
+ 
++#[test]
++fn authorization_fence_does_not_wait_for_the_storage_lease() {
++    let (sent, received) = std::sync::mpsc::channel();
++    let armed = Armed::default();
++    armed.arm(Box::new(move |reason, remaining| {
++        sent.send((reason, remaining)).unwrap();
++    }));
++    armed.fence_now("authorization expired".into());
++    assert_eq!(received.recv().unwrap(), ("authorization expired".into(), Duration::ZERO));
++    armed.fence_now("duplicate".into());
++    assert!(received.try_recv().is_err());
++}
++
+ /// A lease of `lease_ms`, short enough for a test to wait out, renewed
+ /// every 10 ms, a failed renewal retried every 5 ms. Half a lease bounds a
+ /// round, so that a lease thread that cannot renew fences with most of a
+diff --git a/src/workerd/server/cluster/keeper.rs b/src/workerd/server/cluster/keeper.rs
+index c370359..f121bfa 100644
+--- a/src/workerd/server/cluster/keeper.rs
++++ b/src/workerd/server/cluster/keeper.rs
+@@ -38,6 +38,8 @@ use std::sync::atomic::AtomicU64;
+ use std::sync::atomic::Ordering;
+ use std::time::Duration;
+ 
++use crate::authorization::Authorization;
++
+ use cluster_logic::lease;
+ use cluster_logic::lease::Lease;
+ use cluster_logic::lease::Step;
+@@ -404,16 +406,31 @@ impl Thread {
+                     .enable_all()
+                     .build();
+                 let keeper = runtime.map_err(Error::Io).and_then(|runtime| {
++                    let authorization = {
++                        let _runtime = runtime.enter();
++                        Authorization::from_environment()?
++                    };
+                     // A bucket's client is made inside the runtime it runs on.
+                     let bucket = {
+                         let _runtime = runtime.enter();
+                         open()?
+                     };
++                    let authorization = authorization
++                        .map(|authority| {
++                            runtime
++                                .block_on(authority.initial())
++                                .map(|until| (authority, until))
++                        })
++                        .transpose()?;
+                     let registry = Registry::new(bucket.clone(), &node, &address, timing.lease_ms)
+                         .contended_pause(ms(timing.contended_pause_ms));
+-                    Ok((runtime, Keeper::new(bucket, Rc::new(registry), timing)))
++                    Ok((
++                        runtime,
++                        Keeper::new(bucket, Rc::new(registry), timing),
++                        authorization,
++                    ))
+                 });
+-                let (runtime, keeper) = match keeper {
++                let (runtime, keeper, authorization) = match keeper {
+                     Ok(keeper) => keeper,
+                     Err(e) => {
+                         let _ = started.send(Err(e));
+@@ -430,7 +447,7 @@ impl Thread {
+                     armed: armed.clone(),
+                     stopped: false,
+                 };
+-                let serving = serve(keeper, received, fence, armed);
++                let serving = serve(keeper, received, fence, armed, authorization);
+                 watch.stopped = tasks.block_on(&runtime, serving);
+                 // A body that ends any other way fences here, before it
+                 // waits for the tasks and the runtime to end.
+@@ -546,6 +563,12 @@ impl Armed {
+         self.0.set(Some(fence));
+     }
+ 
++    fn fence_now(&self, reason: String) {
++        if let Some(fence) = self.0.take() {
++            fence(reason, Duration::ZERO);
++        }
++    }
++
+     /// Calls the fence, unless it is not armed or was called already.
+     fn fence(&self, reason: String, held: &Held) {
+         if let Some(fence) = self.0.take() {
+@@ -583,8 +606,24 @@ async fn serve(
+     mut commands: mpsc::UnboundedReceiver<Command>,
+     fence: Fence,
+     armed: Armed,
++    authorization: Option<(Authorization, tokio::time::Instant)>,
+ ) -> bool {
+     let mut fence = Some(fence);
++    if let Some((authorization, until)) = authorization {
++        let Some(callback) = fence.take() else {
++            return false;
++        };
++        armed.arm(callback);
++        let armed = armed.clone();
++        let task = tokio::task::spawn_local(async move { authorization.maintain(until).await });
++        tokio::task::spawn_local(async move {
++            let reason = task
++                .await
++                .unwrap_or_else(|_| "Worker authorization task stopped".into());
++            armed.fence_now(reason);
++        });
++    }
++    let mut maintaining = false;
+     while let Some(command) = commands.recv().await {
+         let keeper = Rc::clone(&keeper);
+         match command {
+@@ -594,8 +633,13 @@ async fn serve(
+                 });
+             }
+             Command::Maintain => {
+-                let Some(fence) = fence.take() else { continue };
+-                armed.arm(fence);
++                if maintaining {
++                    continue;
++                }
++                maintaining = true;
++                if let Some(fence) = fence.take() {
++                    armed.arm(fence);
++                }
+                 let armed = armed.clone();
+                 let held = keeper.held();
+                 let rounds = tokio::task::spawn_local(async move { keeper.maintain().await });
+diff --git a/src/workerd/server/cluster/lib.rs b/src/workerd/server/cluster/lib.rs
+index 64ee2f6..d736b7c 100644
+--- a/src/workerd/server/cluster/lib.rs
++++ b/src/workerd/server/cluster/lib.rs
+@@ -44,6 +44,7 @@
+ )]
+ 
+ mod alarms;
++mod authorization;
+ mod aws_auth;
+ pub mod azure;
+ mod azure_auth;
