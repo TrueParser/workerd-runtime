@@ -1,0 +1,46 @@
+name: Anonymous release qualification
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  queues:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: cloudflare/workerd
+          ref: 7eef6fae3a32acd7063619ef211bb18420e31c48
+          path: upstream
+          persist-credentials: false
+          sparse-checkout: src/workerd/server/tests/queues
+      - name: Credential-free pull and native queue qualification
+        shell: bash
+        run: |
+          set -eu
+          export DOCKER_CONFIG=$(mktemp -d)
+          image=ghcr.io/trueparser/workerd-runtime@sha256:e9e411143cb63be9e109a9e58985076615e5df9e7e56d7dc64cf645bbd8490c0
+          docker pull --platform linux/${{ matrix.arch }} "$image"
+          test "$(docker image inspect "$image" --format '{{.Config.User}}')" = '65532:65532'
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint /usr/local/bin/workerd "$image" --version
+          tests="$RUNNER_TEMP/native-queue-tests"
+          mkdir -p "$tests/standard" "$tests/bounds"
+          cp upstream/src/workerd/server/tests/queues/queues-test.* "$tests/standard/"
+          cp upstream/src/workerd/server/tests/queues/queues-test.wd-test "$tests/bounds/queues-test.wd-test"
+          cp qualification/native-queue-storage.js "$tests/bounds/queues-test.js"
+          for suite in standard bounds; do
+            mkdir -p "$tests/$suite/state"
+            sudo chown 65532:65532 "$tests/$suite/state"
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 768m --cpus 2 --mount "type=bind,src=$tests/$suite,dst=/tests,readonly" --mount "type=bind,src=$tests/$suite/state,dst=/state" --entrypoint /usr/local/bin/workerd "$image" test --experimental /tests/queues-test.wd-test --compat-date=2026-01-01 -dTEST_TMPDIR=/state
+          done
